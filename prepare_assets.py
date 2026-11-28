@@ -14,7 +14,10 @@ BASE_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = BASE_DIR / "assets"
 
 DEFAULT_IDLE_SRC = ASSETS_DIR / "raw" / "idle_src.jpg"
+DEFAULT_IDLE_PRESS_SRC = ASSETS_DIR / "raw" / "idle_press_src.jpg"
 DEFAULT_HISS_SRC = ASSETS_DIR / "raw" / "hiss_src.jpg"
+DEFAULT_HISS_PRESS_SRC = ASSETS_DIR / "raw" / "hiss_press_src.jpg"
+HD_SUPERSAMPLE = 3
 
 
 def _is_white_bg_mask(rgb: np.ndarray, lum_thresh: int = 236, sat_thresh: int = 24) -> np.ndarray:
@@ -132,15 +135,33 @@ def remove_white_background(
     return Image.fromarray(rgba, mode="RGBA")
 
 
-def crop_and_resize(rgba: Image.Image, target_max_dim: int = 236, pad: int = 16) -> Image.Image:
-    """Crop tightly to non-transparent character bounds, resize cleanly, and add glow padding."""
+def _opaque_bbox(rgba: Image.Image) -> tuple[int, int, int, int] | None:
     arr = np.array(rgba)
     ys, xs = np.where(arr[:, :, 3] > 12)
     if len(xs) == 0 or len(ys) == 0:
+        return None
+    return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+
+
+def _union_bbox(b1: tuple[int, int, int, int] | None, b2: tuple[int, int, int, int] | None) -> tuple[int, int, int, int] | None:
+    if b1 is None:
+        return b2
+    if b2 is None:
+        return b1
+    return (min(b1[0], b2[0]), min(b1[1], b2[1]), max(b1[2], b2[2]), max(b1[3], b2[3]))
+
+
+def crop_and_resize(
+    rgba: Image.Image,
+    target_max_dim: int = 236,
+    pad: int = 16,
+    crop_box: tuple[int, int, int, int] | None = None,
+) -> Image.Image:
+    """Crop tightly to non-transparent character bounds, resize cleanly, and add glow padding."""
+    box = crop_box or _opaque_bbox(rgba)
+    if box is None:
         return rgba
-    x0, x1 = int(xs.min()), int(xs.max()) + 1
-    y0, y1 = int(ys.min()), int(ys.max()) + 1
-    cropped = rgba.crop((x0, y0, x1, y1))
+    cropped = rgba.crop(box)
 
     cw, ch = cropped.size
     inner_max = max(32, target_max_dim - pad * 2)
@@ -154,21 +175,22 @@ def crop_and_resize(rgba: Image.Image, target_max_dim: int = 236, pad: int = 16)
     return canvas
 
 
+def _resolve_src(name: str, default_path: Path) -> Path:
+    for ext in ("png", "jpg"):
+        cand = ASSETS_DIR / f"{name}.{ext}"
+        if cand.exists():
+            return cand
+    return default_path
+
+
 def build_assets(target_max_dim: int = 236) -> dict[str, Path]:
-    """Generate idle and hiss transparent PNG sprites in assets/."""
+    """Generate 1x and HD supersampled transparent PNG sprites in assets/."""
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
 
-    idle_src = ASSETS_DIR / "custom_idle.png"
-    if not idle_src.exists():
-        idle_src = ASSETS_DIR / "custom_idle.jpg"
-    if not idle_src.exists():
-        idle_src = DEFAULT_IDLE_SRC
-
-    hiss_src = ASSETS_DIR / "custom_hiss.png"
-    if not hiss_src.exists():
-        hiss_src = ASSETS_DIR / "custom_hiss.jpg"
-    if not hiss_src.exists():
-        hiss_src = DEFAULT_HISS_SRC
+    idle_src = _resolve_src("custom_idle", DEFAULT_IDLE_SRC)
+    idle_press_src = _resolve_src("custom_idle_press", DEFAULT_IDLE_PRESS_SRC)
+    hiss_src = _resolve_src("custom_hiss", DEFAULT_HISS_SRC)
+    hiss_press_src = _resolve_src("custom_hiss_press", DEFAULT_HISS_PRESS_SRC)
 
     idle_pockets = [
         (0.530, 0.225),
@@ -194,21 +216,59 @@ def build_assets(target_max_dim: int = 236) -> dict[str, Path]:
         idle_src,
         extra_seed_points=idle_pockets if idle_src == DEFAULT_IDLE_SRC else None,
     )
+    idle_press_rgba = remove_white_background(
+        idle_press_src,
+        extra_seed_points=idle_pockets if idle_press_src == DEFAULT_IDLE_PRESS_SRC else None,
+    )
     hiss_rgba = remove_white_background(
         hiss_src,
         extra_seed_points=hiss_pockets if hiss_src == DEFAULT_HISS_SRC else None,
         seal_puff_roi=(hiss_src == DEFAULT_HISS_SRC),
     )
+    hiss_press_rgba = remove_white_background(
+        hiss_press_src,
+        extra_seed_points=hiss_pockets if hiss_press_src == DEFAULT_HISS_PRESS_SRC else None,
+        seal_puff_roi=False,
+    )
 
-    # Slight extra pad for ambient glow aura
-    idle_final = crop_and_resize(idle_rgba, target_max_dim=target_max_dim, pad=16)
-    hiss_final = crop_and_resize(hiss_rgba, target_max_dim=int(target_max_dim * 1.05), pad=16)
+    # Lock crop alignment across (idle, idle_press) and (hiss, hiss_press) pairs when raw sizes match
+    idle_box = (
+        _union_bbox(_opaque_bbox(idle_rgba), _opaque_bbox(idle_press_rgba))
+        if idle_rgba.size == idle_press_rgba.size
+        else _opaque_bbox(idle_rgba)
+    )
+    idle_press_box = idle_box if idle_rgba.size == idle_press_rgba.size else _opaque_bbox(idle_press_rgba)
 
-    idle_out = ASSETS_DIR / "idle.png"
-    hiss_out = ASSETS_DIR / "hiss.png"
-    idle_final.save(idle_out, "PNG")
-    hiss_final.save(hiss_out, "PNG")
-    return {"idle": idle_out, "hiss": hiss_out}
+    hiss_box = (
+        _union_bbox(_opaque_bbox(hiss_rgba), _opaque_bbox(hiss_press_rgba))
+        if hiss_rgba.size == hiss_press_rgba.size
+        else _opaque_bbox(hiss_rgba)
+    )
+    hiss_press_box = hiss_box if hiss_rgba.size == hiss_press_rgba.size else _opaque_bbox(hiss_press_rgba)
+
+    outputs: dict[str, Path] = {}
+    hiss_dim = int(target_max_dim * 1.05)
+    specs = [
+        ("idle", idle_rgba, target_max_dim, idle_box),
+        ("idle_press", idle_press_rgba, target_max_dim, idle_press_box),
+        ("hiss", hiss_rgba, hiss_dim, hiss_box),
+        ("hiss_press", hiss_press_rgba, hiss_dim, hiss_press_box),
+    ]
+    for name, rgba, dim, box in specs:
+        out_1x = ASSETS_DIR / f"{name}.png"
+        crop_and_resize(rgba, target_max_dim=dim, pad=16, crop_box=box).save(out_1x, "PNG")
+        outputs[name] = out_1x
+
+        out_hd = ASSETS_DIR / f"{name}_hd.png"
+        crop_and_resize(
+            rgba,
+            target_max_dim=dim * HD_SUPERSAMPLE,
+            pad=16 * HD_SUPERSAMPLE,
+            crop_box=box,
+        ).save(out_hd, "PNG")
+        outputs[f"{name}_hd"] = out_hd
+
+    return outputs
 
 
 if __name__ == "__main__":

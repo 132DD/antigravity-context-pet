@@ -330,11 +330,25 @@ class ContextPetApp:
         self._pending_tk_snap = False
         self._pending_sync_rescan = False
 
-        # Ensure assets exist at configured size
+        # Ensure assets exist at configured size (including press expressions and HD supersampled masters)
         sprite_size = int(self.cfg.get("sprite_size", 236))
         idle_png = ASSETS_DIR / "idle.png"
+        idle_press_png = ASSETS_DIR / "idle_press.png"
         hiss_png = ASSETS_DIR / "hiss.png"
-        if not idle_png.exists() or not hiss_png.exists():
+        hiss_press_png = ASSETS_DIR / "hiss_press.png"
+        if not all(
+            p.exists()
+            for p in (
+                idle_png,
+                idle_press_png,
+                hiss_png,
+                hiss_press_png,
+                ASSETS_DIR / "idle_hd.png",
+                ASSETS_DIR / "idle_press_hd.png",
+                ASSETS_DIR / "hiss_hd.png",
+                ASSETS_DIR / "hiss_press_hd.png",
+            )
+        ):
             build_assets(target_max_dim=sprite_size)
 
         self.root = tk.Tk()
@@ -359,6 +373,8 @@ class ContextPetApp:
             start_x=max(20, sw - 280),
             start_y=max(20, sh - 260),
             on_drag_end=self._on_pet_drag_end,
+            idle_press_path=idle_press_png,
+            hiss_press_path=hiss_press_png,
         )
 
         self._menu = tk.Menu(self.root, tearoff=0)

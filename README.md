@@ -7,9 +7,9 @@ A floating Windows desktop chibi catgirl pet & real-time context/token monitor f
 
 ## ✨ 立绘预览 / Sprite Preview
 
-| 哄睡 / 贴边半藏 (`idle.png`) | 点击唤醒 / 炸毛哈气 (`hiss.png`) |
-| :---: | :---: |
-| <img src="assets/idle.png" width="200" alt="Idle Sleeping Sprite" /> | <img src="assets/hiss.png" width="200" alt="Awake Hissing Sprite" /> |
+| 哄睡 / 贴边半藏 (`idle.png`) | 睡眠按压 / 不耐烦 (`idle_press.png`) | 唤醒 / 炸毛哈气 (`hiss.png`) | 哈气按压 / 委屈闭嘴 (`hiss_press.png`) |
+| :---: | :---: | :---: | :---: |
+| <img src="assets/idle.png" width="160" alt="Idle Sleeping Sprite" /> | <img src="assets/idle_press.png" width="160" alt="Idle Press Annoyed Sprite" /> | <img src="assets/hiss.png" width="160" alt="Awake Hissing Sprite" /> | <img src="assets/hiss_press.png" width="160" alt="Hiss Press Aggrieved Sprite" /> |
 
 ---
 
@@ -17,7 +17,7 @@ A floating Windows desktop chibi catgirl pet & real-time context/token monitor f
 
 - **高帧率逐像素透明桌面桌宠（Win32 Layered Window）**
   - 基于 `UpdateLayeredWindow` + `DIBSection` + `OpenCV` / `NumPy` 渲染逐像素抗锯齿透明精灵，无白边、无方框，内置呼吸光晕与星芒高光。
-  - 鼠标按下平滑挤压（`SQUASH`）、松手回弹 `1.0s` 阻尼弹簧动画（最高约 `140+ FPS`），并带微抖动防误触分离（位移 `<= 6px` 判定为点击，`> 6px` 判定为拖拽）。
+  - **四态表情联动 + 3x 超采样抗模糊**：睡眠按压/长按切换为闭眼不耐烦表情，松手弹出哈气；哈气按压/长按切换为闭嘴委屈表情，松手回到睡眠。压缩与 `1.0s` 阻尼弹簧动画全程直接从 `3x` 高清母版下采样（`INTER_AREA`），保持约 `240+ FPS` 渲染速度与锐利线条，同时带微抖动防误触分离（位移 `<= 6px` 判定为点击，`> 6px` 判定为拖拽）。
 - **窗口左右贴边自动吸附 & 哄睡半藏探头**
   - 拖拽至 Antigravity 主窗口左/右可见边缘 `44px` 内松手，自动吸附到对应边缘并按 Windows 11 `DWMWA_EXTENDED_FRAME_BOUNDS` 严格对齐可见边框。
   - **吸附态哄睡**：自动向右隐藏下半身与尾巴（贴左边时自动水平镜像），仅露出睡颜与猫耳探头；往窗内拖拽可跟手 1:1 丝滑拉出全身而不误触唤醒。
@@ -99,9 +99,11 @@ python install_autostart.py --uninstall
 
 将白底或透明背景角色图放在 `assets/` 目录中：
 - `assets/custom_idle.png`（或 `.jpg`）
+- `assets/custom_idle_press.png`（可选，睡姿按压表情）
 - `assets/custom_hiss.png`（或 `.jpg`）
+- `assets/custom_hiss_press.png`（可选，哈气按压表情）
 
-然后运行 `python prepare_assets.py`，或在挂件右键菜单点击 **「重新生成并加载立绘」**，即可自动去白底、消除杂边并生成透明 `assets/idle.png` 与 `assets/hiss.png`。
+然后运行 `python prepare_assets.py`，或在挂件右键菜单点击 **「重新生成并加载立绘」**，即可自动去白底、消除杂边并生成透明 `1x` 与 `3x` HD 立绘文件。
 
 ---
 
@@ -110,18 +112,20 @@ python install_autostart.py --uninstall
 ```text
 antigravity-context-pet/
 ├── app.py                  # 主控制器、Win32 事件钩子跟随与 --supervisor 守护模式
-├── pet_window.py           # 逐像素透明 Win32 桌宠渲染、弹簧动画与贴边吸附交互
+├── pet_window.py           # 逐像素透明 Win32 桌宠渲染、弹簧动画、按压切脸与贴边吸附
 ├── monitor_panel.py        # 深色玻璃质感上下文与速率监视面板
 ├── context_reader.py       # Antigravity 本地日志 (.pbtxt / transcript.jsonl) 解析与缓存
-├── prepare_assets.py       # 自动抠图与透明立绘预处理工具
+├── prepare_assets.py       # 自动抠图与 1x / 3x HD 透明立绘预处理工具
 ├── install_autostart.py    # Windows Startup 静默自启动安装/卸载脚本
 ├── start_widget.bat        # 便携启动批处理脚本
 ├── requirements.txt        # Python 依赖列表
 ├── LICENSE                 # MIT License
 └── assets/
-    ├── idle.png            # 预处理后睡姿透明立绘
-    ├── hiss.png            # 预处理后哈气透明立绘
-    └── raw/                # 原始立绘原图 (idle_src.jpg / hiss_src.jpg)
+    ├── idle.png / *_hd.png       # 睡姿透明立绘 (1x & 3x HD)
+    ├── idle_press.png / *_hd.png # 睡眠按压不耐烦立绘 (1x & 3x HD)
+    ├── hiss.png / *_hd.png       # 哈气透明立绘 (1x & 3x HD)
+    ├── hiss_press.png / *_hd.png # 哈气按压委屈立绘 (1x & 3x HD)
+    └── raw/                      # 原始立绘原图 (idle/hiss 及按压态原图)
 ```
 
 ---

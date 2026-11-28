@@ -6,6 +6,7 @@ import ctypes
 import ctypes.wintypes as wt
 import math
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -189,6 +190,31 @@ def _to_premultiplied_bgra(rgba: Image.Image) -> np.ndarray:
     return np.ascontiguousarray(bgra)
 
 
+@dataclass
+class _SpriteEntry:
+    lit_1x: np.ndarray
+    lit_hd: np.ndarray
+    aura_1x: np.ndarray
+    w: int
+    h: int
+
+
+def _apply_sheen_premultiplied(rgba: Image.Image) -> np.ndarray:
+    """Apply subtle upper-left lighting sheen and convert RGBA image to premultiplied BGRA."""
+    w, h = rgba.size
+    arr = np.array(rgba, dtype=np.float32)
+    yy, xx = np.mgrid[0:h, 0:w]
+    grad = np.clip(1.0 - (0.65 * (xx / max(w - 1, 1)) + 0.85 * (yy / max(h - 1, 1))), 0.0, 1.0)
+    lum = (arr[:, :, 0] * 0.299 + arr[:, :, 1] * 0.587 + arr[:, :, 2] * 0.114) / 255.0
+    sheen_mask = (grad ** 1.6) * np.clip((lum - 0.18) * 1.4, 0.0, 1.0) * 26.0
+    arr[:, :, 0] = np.clip(arr[:, :, 0] + sheen_mask * 0.85, 0, 255)
+    arr[:, :, 1] = np.clip(arr[:, :, 1] + sheen_mask * 0.92, 0, 255)
+    arr[:, :, 2] = np.clip(arr[:, :, 2] + sheen_mask * 1.00, 0, 255)
+
+    lit = Image.fromarray(arr.astype(np.uint8), mode="RGBA")
+    return _to_premultiplied_bgra(lit)
+
+
 def _make_lit_layers(rgba: Image.Image, glow_rgb: tuple[int, int, int]) -> tuple[np.ndarray, np.ndarray]:
     """Create premultiplied BGRA (lit_sprite, soft_aura_glow) arrays."""
     w, h = rgba.size
@@ -203,18 +229,7 @@ def _make_lit_layers(rgba: Image.Image, glow_rgb: tuple[int, int, int]) -> tuple
     aura_outer = aura_outer.filter(ImageFilter.GaussianBlur(radius=12.0))
 
     aura = Image.alpha_composite(aura_outer, aura_inner)
-
-    arr = np.array(rgba, dtype=np.float32)
-    yy, xx = np.mgrid[0:h, 0:w]
-    grad = np.clip(1.0 - (0.65 * (xx / max(w - 1, 1)) + 0.85 * (yy / max(h - 1, 1))), 0.0, 1.0)
-    lum = (arr[:, :, 0] * 0.299 + arr[:, :, 1] * 0.587 + arr[:, :, 2] * 0.114) / 255.0
-    sheen_mask = (grad ** 1.6) * np.clip((lum - 0.18) * 1.4, 0.0, 1.0) * 26.0
-    arr[:, :, 0] = np.clip(arr[:, :, 0] + sheen_mask * 0.85, 0, 255)
-    arr[:, :, 1] = np.clip(arr[:, :, 1] + sheen_mask * 0.92, 0, 255)
-    arr[:, :, 2] = np.clip(arr[:, :, 2] + sheen_mask * 1.00, 0, 255)
-
-    lit = Image.fromarray(arr.astype(np.uint8), mode="RGBA")
-    return _to_premultiplied_bgra(lit), _to_premultiplied_bgra(aura)
+    return _apply_sheen_premultiplied(rgba), _to_premultiplied_bgra(aura)
 
 
 class PetWindow:
@@ -239,9 +254,13 @@ class PetWindow:
         start_x: int = 2300,
         start_y: int = 1200,
         on_drag_end: Optional[Callable[[], None]] = None,
+        idle_press_path: Optional[Path] = None,
+        hiss_press_path: Optional[Path] = None,
     ) -> None:
         self.idle_path = idle_path
         self.hiss_path = hiss_path
+        self.idle_press_path = idle_press_path or idle_path.with_name("idle_press.png")
+        self.hiss_press_path = hiss_press_path or hiss_path.with_name("hiss_press.png")
         self.on_toggle = on_toggle
         self.on_move = on_move
         self.on_right_click = on_right_click
@@ -345,10 +364,25 @@ class PetWindow:
             gdi32.DeleteDC(self._mem_dc)
             self._mem_dc = None
 
+    def _load_hd_variant(self, base_path: Path, flip: bool, fallback_1x: np.ndarray) -> np.ndarray:
+        hd_path = base_path.with_name(f"{base_path.stem}_hd{base_path.suffix}")
+        if not hd_path.exists():
+            return fallback_1x
+        hd_img = Image.open(hd_path).convert("RGBA")
+        if flip:
+            hd_img = hd_img.transpose(Image.FLIP_LEFT_RIGHT)
+        return _apply_sheen_premultiplied(hd_img)
+
     def _load_sprites(self) -> None:
         idle_raw = Image.open(self.idle_path).convert("RGBA")
         idle_flip_raw = idle_raw.transpose(Image.FLIP_LEFT_RIGHT)
         hiss_raw = Image.open(self.hiss_path).convert("RGBA")
+
+        idle_press_src = self.idle_press_path if self.idle_press_path.exists() else self.idle_path
+        hiss_press_src = self.hiss_press_path if self.hiss_press_path.exists() else self.hiss_path
+        idle_press_raw = Image.open(idle_press_src).convert("RGBA")
+        idle_press_flip_raw = idle_press_raw.transpose(Image.FLIP_LEFT_RIGHT)
+        hiss_press_raw = Image.open(hiss_press_src).convert("RGBA")
 
         alpha_col = np.array(idle_raw)[:, :, 3].max(axis=0)
         xs = np.where(alpha_col > 10)[0]
@@ -362,17 +396,27 @@ class PetWindow:
         else:
             self._idle_split_frac = self.VISIBLE_HEAD_FRAC
 
-        self.canvas_w = max(idle_raw.width, hiss_raw.width) + 32
-        self.canvas_h = max(idle_raw.height, hiss_raw.height) + 32
+        self.canvas_w = max(idle_raw.width, hiss_raw.width, idle_press_raw.width, hiss_press_raw.width) + 32
+        self.canvas_h = max(idle_raw.height, hiss_raw.height, idle_press_raw.height, hiss_press_raw.height) + 32
 
-        self.sprites: dict[str, tuple[np.ndarray, np.ndarray, int, int]] = {}
-        for key, img, glow in [
-            ("idle", idle_raw, (138, 165, 255)),
-            ("idle_flip", idle_flip_raw, (138, 165, 255)),
-            ("hiss", hiss_raw, (235, 138, 255)),
+        self.sprites: dict[str, _SpriteEntry] = {}
+        for key, img, glow, src_path, flip in [
+            ("idle", idle_raw, (138, 165, 255), self.idle_path, False),
+            ("idle_flip", idle_flip_raw, (138, 165, 255), self.idle_path, True),
+            ("idle_press", idle_press_raw, (138, 165, 255), idle_press_src, False),
+            ("idle_press_flip", idle_press_flip_raw, (138, 165, 255), idle_press_src, True),
+            ("hiss", hiss_raw, (235, 138, 255), self.hiss_path, False),
+            ("hiss_press", hiss_press_raw, (235, 138, 255), hiss_press_src, False),
         ]:
-            lit_pre, aura_pre = _make_lit_layers(img, glow)
-            self.sprites[key] = (lit_pre, aura_pre, img.width, img.height)
+            lit_1x, aura_1x = _make_lit_layers(img, glow)
+            lit_hd = self._load_hd_variant(src_path, flip=flip, fallback_1x=lit_1x)
+            self.sprites[key] = _SpriteEntry(
+                lit_1x=lit_1x,
+                lit_hd=lit_hd,
+                aura_1x=aura_1x,
+                w=img.width,
+                h=img.height,
+            )
 
     def _tuck_shift_distance(self, sw: int) -> int:
         px_base = (self.canvas_w - sw) // 2
@@ -550,7 +594,7 @@ class PetWindow:
             self._drag_exceeded_click = True
 
         if self._pulling_from_dock is not None:
-            tuck_dist = self._tuck_shift_distance(self.sprites["idle"][2])
+            tuck_dist = self._tuck_shift_distance(self.sprites["idle"].w)
             _, ny = self._clamp_pos(self.x, self._drag_start_pos[1] + dy)
             pulled = -dx if self._pulling_from_dock == "right" else dx
             if pulled < tuck_dist:
@@ -757,27 +801,41 @@ class PetWindow:
         tuck = self._update_tuck_anim(now)
         sx, sy, glow_strength, flash = self._compute_anim(now)
 
-        if self.is_awake:
-            key = "hiss"
-        elif (
+        left_idle = (
             self.dock_side == "left"
             or (self._tuck_side == "left" and tuck > 0.002)
             or self._keep_flip_until_release
-        ):
+        )
+        if self._pressed:
+            if self.is_awake:
+                key = "hiss_press"
+            elif left_idle:
+                key = "idle_press_flip"
+            else:
+                key = "idle_press"
+        elif self.is_awake:
+            key = "hiss"
+        elif left_idle:
             key = "idle_flip"
         else:
             key = "idle"
-        lit_pre, aura_pre, base_w, base_h = self.sprites[key]
+        entry = self.sprites[key]
+        base_w, base_h = entry.w, entry.h
 
         sw = max(1, round(base_w * sx))
         sh = max(1, round(base_h * sy))
 
         if sw == base_w and sh == base_h:
-            aura_s = aura_pre
-            lit_s = lit_pre
+            aura_s = entry.aura_1x
+            lit_s = entry.lit_1x
         else:
-            aura_s = cv2.resize(aura_pre, (sw, sh), interpolation=cv2.INTER_LINEAR)
-            lit_s = cv2.resize(lit_pre, (sw, sh), interpolation=cv2.INTER_LINEAR)
+            aura_s = cv2.resize(entry.aura_1x, (sw, sh), interpolation=cv2.INTER_LINEAR)
+            interp_lit = (
+                cv2.INTER_AREA
+                if (entry.lit_hd.shape[1] >= sw and entry.lit_hd.shape[0] >= sh)
+                else cv2.INTER_CUBIC
+            )
+            lit_s = cv2.resize(entry.lit_hd, (sw, sh), interpolation=interp_lit)
 
         # Fast premultiplied over-blend: out = lit + aura * glow * (1 - lit_alpha)
         g = np.float32(glow_strength)
