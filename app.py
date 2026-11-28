@@ -293,7 +293,7 @@ def load_config() -> dict:
             pass
     return {
         "context_limit": DEFAULT_LIMIT,
-        "sprite_size": 236,
+        "sprite_size": 280,
         "rel_right": None,
         "rel_bottom": None,
     }
@@ -331,7 +331,7 @@ class ContextPetApp:
         self._pending_sync_rescan = False
 
         # Ensure assets exist at configured size (including press expressions and HD supersampled masters)
-        sprite_size = int(self.cfg.get("sprite_size", 236))
+        sprite_size = int(self.cfg.get("sprite_size", 280))
         idle_png = ASSETS_DIR / "idle.png"
         idle_press_png = ASSETS_DIR / "idle_press.png"
         hiss_png = ASSETS_DIR / "hiss.png"
@@ -389,8 +389,9 @@ class ContextPetApp:
 
         size_menu = tk.Menu(self._menu, tearoff=0)
         size_menu.add_command(label="小号 (160px)", command=lambda: self._change_sprite_size(160))
-        size_menu.add_command(label="标准 (236px · 推荐)", command=lambda: self._change_sprite_size(236))
-        size_menu.add_command(label="大号 (280px)", command=lambda: self._change_sprite_size(280))
+        size_menu.add_command(label="标准 (236px)", command=lambda: self._change_sprite_size(236))
+        size_menu.add_command(label="大号 (280px · 默认)", command=lambda: self._change_sprite_size(280))
+        size_menu.add_command(label="超大号 (320px)", command=lambda: self._change_sprite_size(320))
         self._menu.add_cascade(label="调整立绘大小", menu=size_menu)
 
         self._menu.add_command(label="重新生成并加载立绘", command=self._menu_reload_assets)
@@ -774,7 +775,7 @@ class ContextPetApp:
                 )
 
     def _menu_reload_assets(self) -> None:
-        build_assets(target_max_dim=int(self.cfg.get("sprite_size", 236)))
+        build_assets(target_max_dim=int(self.cfg.get("sprite_size", 280)))
         self.pet.reload_sprites()
 
     def _menu_pause(self) -> None:

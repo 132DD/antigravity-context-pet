@@ -153,7 +153,7 @@ def _union_bbox(b1: tuple[int, int, int, int] | None, b2: tuple[int, int, int, i
 
 def crop_and_resize(
     rgba: Image.Image,
-    target_max_dim: int = 236,
+    target_max_dim: int = 280,
     pad: int = 16,
     crop_box: tuple[int, int, int, int] | None = None,
 ) -> Image.Image:
@@ -183,7 +183,7 @@ def _resolve_src(name: str, default_path: Path) -> Path:
     return default_path
 
 
-def build_assets(target_max_dim: int = 236) -> dict[str, Path]:
+def build_assets(target_max_dim: int = 280) -> dict[str, Path]:
     """Generate 1x and HD supersampled transparent PNG sprites in assets/."""
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
 
