@@ -36,6 +36,8 @@ WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 WM_RBUTTONUP = 0x0205
 WM_CAPTURECHANGED = 0x0215
+WM_DISPLAYCHANGE = 0x007E
+WM_DPICHANGED = 0x02E0
 
 ULW_ALPHA = 0x00000002
 AC_SRC_OVER = 0x00
@@ -130,6 +132,8 @@ user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
 user32.ShowWindow.restype = wt.BOOL
 user32.IsWindowVisible.argtypes = [wt.HWND]
 user32.IsWindowVisible.restype = wt.BOOL
+user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+user32.GetWindowRect.restype = wt.BOOL
 user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
 user32.GetWindow.restype = wt.HWND
 user32.SetWindowPos.argtypes = [
@@ -256,6 +260,7 @@ class PetWindow:
         on_drag_end: Optional[Callable[[], None]] = None,
         idle_press_path: Optional[Path] = None,
         hiss_press_path: Optional[Path] = None,
+        on_display_change: Optional[Callable[[], None]] = None,
     ) -> None:
         self.idle_path = idle_path
         self.hiss_path = hiss_path
@@ -265,6 +270,7 @@ class PetWindow:
         self.on_move = on_move
         self.on_right_click = on_right_click
         self.on_drag_end = on_drag_end
+        self.on_display_change = on_display_change
 
         self.x = start_x
         self.y = start_y
@@ -303,6 +309,7 @@ class PetWindow:
         self._moved_dirty = False
         self._pending_toggle: Optional[bool] = None
         self._pending_rclick: Optional[tuple[int, int]] = None
+        self._pending_display_change = False
 
         self._mem_dc = None
         self._hbmp = None
@@ -531,6 +538,9 @@ class PetWindow:
                         self._undocked_from = None
                         self._keep_flip_until_release = False
                     return 0
+                if msg in (WM_DISPLAYCHANGE, WM_DPICHANGED):
+                    self._pending_display_change = True
+                    return 0
             except Exception:
                 pass
             return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -700,6 +710,10 @@ class PetWindow:
         self._render_frame()
 
     def poll_events(self) -> None:
+        if self._pending_display_change:
+            self._pending_display_change = False
+            if self.on_display_change is not None:
+                self.on_display_change()
         if self._moved_dirty:
             self._moved_dirty = False
             self.on_move(self.x, self.y, self.canvas_w, self.canvas_h)
@@ -715,6 +729,24 @@ class PetWindow:
             rx, ry = self._pending_rclick
             self._pending_rclick = None
             self.on_right_click(rx, ry)
+
+    def sync_window_pos(self) -> bool:
+        """Ensure actual Win32 HWND origin/size still matches `(self.x, self.y)`."""
+        if not self.hwnd or not self.visible:
+            return False
+        rect = wt.RECT()
+        if not user32.GetWindowRect(self.hwnd, ctypes.byref(rect)):
+            return False
+        rw = rect.right - rect.left
+        rh = rect.bottom - rect.top
+        if (rect.left, rect.top) != (self.x, self.y) or rw != self.canvas_w or rh != self.canvas_h:
+            self._render_frame()
+            user32.SetWindowPos(
+                self.hwnd, None, self.x, self.y, self.canvas_w, self.canvas_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            return True
+        return False
 
     def set_awake(self, awake: bool, animate: bool = True) -> None:
         if self.is_awake == awake:

@@ -48,10 +48,12 @@ WINEVENTPROC = ctypes.WINFUNCTYPE(
     None, wt.HANDLE, wt.DWORD, wt.HWND, wt.LONG, wt.LONG, wt.DWORD, wt.DWORD
 )
 GW_HWNDPREV = 3
+GW_OWNER = 4
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080
+DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
 EVENT_SYSTEM_MOVESIZESTART = 0x000A
 EVENT_SYSTEM_MOVESIZEEND = 0x000B
 EVENT_SYSTEM_MINIMIZESTART = 0x0016
@@ -174,6 +176,32 @@ def get_antigravity_pids() -> set[int]:
         kernel32.CloseHandle(snap)
 
 
+def _is_valid_antigravity_window(hwnd: int) -> Optional[tuple[int, bool]]:
+    """Return `(area, is_iconic)` if `hwnd` is a primary visible non-cloaked Antigravity window."""
+    if not user32.IsWindowVisible(hwnd):
+        return None
+    cloaked = ctypes.c_int(0)
+    dwmapi.DwmGetWindowAttribute(wt.HWND(hwnd), DWMWA_CLOAKED, ctypes.byref(cloaked), 4)
+    if cloaked.value != 0:
+        return None
+    ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    if ex_style & WS_EX_TOOLWINDOW:
+        return None
+    if user32.GetWindow(wt.HWND(hwnd), GW_OWNER):
+        return None
+    if user32.GetWindowTextLengthW(hwnd) <= 0:
+        return None
+
+    iconic = bool(user32.IsIconic(hwnd))
+    rect = wt.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    w = rect.right - rect.left
+    h = rect.bottom - rect.top
+    if not iconic and (w < 360 or h < 260):
+        return None
+    return (max(0, w * h), iconic)
+
+
 def find_antigravity_windows(
     pids: set[int],
 ) -> tuple[Optional[int], set[int]]:
@@ -190,17 +218,12 @@ def find_antigravity_windows(
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if pid.value not in pids:
             return True
-        if not user32.IsWindowVisible(hwnd):
+        info = _is_valid_antigravity_window(hwnd)
+        if info is None:
             return True
-        iconic = bool(user32.IsIconic(hwnd))
-        rect = wt.RECT()
-        user32.GetWindowRect(hwnd, ctypes.byref(rect))
-        w = rect.right - rect.left
-        h = rect.bottom - rect.top
-        if not iconic and (w < 360 or h < 260):
-            return True
+        area, iconic = info
         all_hwnds.add(hwnd)
-        candidates.append((hwnd, max(0, w * h), iconic))
+        candidates.append((hwnd, area, iconic))
         return True
 
     user32.EnumWindows(WNDENUMPROC(_cb), 0)
@@ -375,6 +398,7 @@ class ContextPetApp:
             on_drag_end=self._on_pet_drag_end,
             idle_press_path=idle_press_png,
             hiss_press_path=hiss_press_png,
+            on_display_change=self._on_display_change,
         )
 
         self._menu = tk.Menu(self.root, tearoff=0)
@@ -413,7 +437,12 @@ class ContextPetApp:
         max_y = max(min_y, b - self.pet.canvas_h + 6)
         return (min_x, min_y, max_x, max_y)
 
-    def _apply_rel_pos_in_rect(self, ag_rect: tuple[int, int, int, int], apply_pos: bool = True) -> None:
+    def _apply_rel_pos_in_rect(
+        self,
+        ag_rect: tuple[int, int, int, int],
+        apply_pos: bool = True,
+        persist_clamped: bool = False,
+    ) -> None:
         _, _, r, b = ag_rect
         bounds = self._compute_pet_bounds(ag_rect)
         min_x, _, max_x, _ = bounds
@@ -451,8 +480,10 @@ class ContextPetApp:
         self.pet.move_to(target_x, target_y)
         if not self.pet._dragging and self.pet.dock_side != dock_side:
             self.pet.set_dock_side(dock_side, animate=False)
-        self.cfg["rel_right"] = r - self.pet.x
-        self.cfg["rel_bottom"] = b - self.pet.y
+        if persist_clamped or rel_r is None or dock_side in ("left", "right"):
+            self.cfg["rel_right"] = r - self.pet.x
+        if persist_clamped or rel_b is None:
+            self.cfg["rel_bottom"] = b - self.pet.y
 
     def _uninstall_win_hook(self) -> None:
         if self._win_hook_sys:
@@ -618,16 +649,23 @@ class ContextPetApp:
 
             if self._ag_rect != new_rect:
                 self._snap_to_antigravity_rect(sync_tk=True)
+                if not self._ag_moving:
+                    dlog(f"rect: {new_rect} -> pet=({self.pet.x},{self.pet.y}) dock={self.pet.dock_side}")
+            elif self.pet.visible and self.pet.sync_window_pos():
+                dlog(f"hwnd_drift_fixed: pet=({self.pet.x},{self.pet.y}) rect={new_rect}")
+                if self.panel.visible:
+                    self.panel.dock_near_pet(
+                        self.pet.x, self.pet.y, self.pet.canvas_w, self.pet.canvas_h, bounds=new_rect
+                    )
 
-            # Sync active Antigravity window if foreground switched to another Antigravity window
+            # Sync active Antigravity window if foreground switched to another primary Antigravity window
             fg = user32.GetForegroundWindow()
             fg_pid = wt.DWORD()
             if fg:
                 user32.GetWindowThreadProcessId(fg, ctypes.byref(fg_pid))
-            if fg_pid.value in self._ag_pids and fg != self._ag_hwnd and user32.IsWindowVisible(fg):
-                fr = wt.RECT()
-                user32.GetWindowRect(fg, ctypes.byref(fr))
-                if (fr.right - fr.left) >= 360 and (fr.bottom - fr.top) >= 260:
+            if fg_pid.value in self._ag_pids and fg != self._ag_hwnd:
+                info = _is_valid_antigravity_window(fg)
+                if info is not None and not info[1]:
                     self._ag_hwnd = fg
                     self._ag_all_hwnds.add(fg)
 
@@ -761,18 +799,30 @@ class ContextPetApp:
         self.cfg["locked"] = locked
         save_config(self.cfg)
 
+    def _on_display_change(self) -> None:
+        dlog("display_change: forcing full window resync")
+        self._ag_rect = None
+        self._sync_antigravity_window(force_rescan=True)
+        if self.pet.visible:
+            self.pet._render_frame()
+            self.pet.sync_window_pos()
+            if self.panel.visible and self._ag_rect is not None:
+                self.panel.dock_near_pet(
+                    self.pet.x, self.pet.y, self.pet.canvas_w, self.pet.canvas_h, bounds=self._ag_rect
+                )
+
     def _change_sprite_size(self, size: int) -> None:
         self.cfg["sprite_size"] = size
-        save_config(self.cfg)
         build_assets(target_max_dim=size)
         self.pet.reload_sprites()
         if self._ag_rect is not None:
-            self._apply_rel_pos_in_rect(self._ag_rect)
+            self._apply_rel_pos_in_rect(self._ag_rect, persist_clamped=True)
             self.pet._render_frame()
             if self.panel.visible:
                 self.panel.dock_near_pet(
                     self.pet.x, self.pet.y, self.pet.canvas_w, self.pet.canvas_h, bounds=self._ag_rect
                 )
+        save_config(self.cfg)
 
     def _menu_reload_assets(self) -> None:
         build_assets(target_max_dim=int(self.cfg.get("sprite_size", 280)))
@@ -913,11 +963,33 @@ def run_supervisor(no_replace: bool = False) -> None:
         backoff = 1.5 if elapsed > 30.0 else min(30.0, backoff * 2.0)
 
 
-def main() -> None:
+def enable_dpi_awareness() -> None:
+    """Use Per-Monitor v2 DPI awareness so display/scaling switches match Electron physical rects."""
+    try:
+        fn = getattr(user32, "SetProcessDpiAwarenessContext", None)
+        if fn is not None:
+            fn.argtypes = [ctypes.c_void_p]
+            fn.restype = wt.BOOL
+            if fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2):
+                return
+    except Exception:
+        pass
+    try:
+        shcore = ctypes.windll.shcore
+        shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
+        shcore.SetProcessDpiAwareness.restype = ctypes.c_long
+        if shcore.SetProcessDpiAwareness(2) == 0:
+            return
+    except Exception:
+        pass
     try:
         user32.SetProcessDPIAware()
     except Exception:
         pass
+
+
+def main() -> None:
+    enable_dpi_awareness()
 
     parser = argparse.ArgumentParser(description="Antigravity floating context pet")
     parser.add_argument("--watch", action="store_true", help="Watch Antigravity.exe and auto-show/hide")
