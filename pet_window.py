@@ -279,6 +279,9 @@ class PetWindow:
         self.locked = False
         self._is_topmost = False
         self._bounds: Optional[tuple[int, int, int, int]] = None
+        self.display_scale: float = 1.0
+        self.base_canvas_w: int = 320
+        self.base_canvas_h: int = 320
 
         self.dock_side: Optional[str] = None
         self._tuck_side: Optional[str] = None
@@ -403,8 +406,10 @@ class PetWindow:
         else:
             self._idle_split_frac = self.VISIBLE_HEAD_FRAC
 
-        self.canvas_w = max(idle_raw.width, hiss_raw.width, idle_press_raw.width, hiss_press_raw.width) + 32
-        self.canvas_h = max(idle_raw.height, hiss_raw.height, idle_press_raw.height, hiss_press_raw.height) + 32
+        self.base_canvas_w = max(idle_raw.width, hiss_raw.width, idle_press_raw.width, hiss_press_raw.width) + 32
+        self.base_canvas_h = max(idle_raw.height, hiss_raw.height, idle_press_raw.height, hiss_press_raw.height) + 32
+        self.canvas_w = max(80, round(self.base_canvas_w * self.display_scale))
+        self.canvas_h = max(80, round(self.base_canvas_h * self.display_scale))
 
         self.sprites: dict[str, _SpriteEntry] = {}
         for key, img, glow, src_path, flip in [
@@ -462,6 +467,25 @@ class PetWindow:
                 if self._tuck_progress <= 0.002 and self.dock_side is None:
                     self._tuck_side = None
         return self._tuck_progress
+
+    @property
+    def edge_snap_dist(self) -> int:
+        return max(24, round(self.EDGE_SNAP_DIST * self.display_scale))
+
+    def set_display_scale(self, scale: float) -> bool:
+        """Proportionally scale sprite & canvas (clamped to [0.30, 1.0]) using HD masters."""
+        clamped = min(1.0, max(0.30, float(scale)))
+        target_w = max(80, round(self.base_canvas_w * clamped))
+        target_h = max(80, round(self.base_canvas_h * clamped))
+        if abs(clamped - self.display_scale) < 0.015 and target_w == self.canvas_w and target_h == self.canvas_h:
+            return False
+        self.display_scale = clamped
+        self.canvas_w = target_w
+        self.canvas_h = target_h
+        if getattr(self, "hwnd", None):
+            self._alloc_dib_surface()
+            self._render_frame()
+        return True
 
     def reload_sprites(self) -> None:
         self._load_sprites()
@@ -604,7 +628,7 @@ class PetWindow:
             self._drag_exceeded_click = True
 
         if self._pulling_from_dock is not None:
-            tuck_dist = self._tuck_shift_distance(self.sprites["idle"].w)
+            tuck_dist = self._tuck_shift_distance(max(1, round(self.sprites["idle"].w * self.display_scale)))
             _, ny = self._clamp_pos(self.x, self._drag_start_pos[1] + dy)
             pulled = -dx if self._pulling_from_dock == "right" else dx
             if pulled < tuck_dist:
@@ -644,14 +668,16 @@ class PetWindow:
             self._moved_dirty = True
             if self._bounds is not None:
                 min_x, _, max_x, _ = self._bounds
-                if self._undocked_from == "left" and nx > min_x + self.EDGE_SNAP_DIST + 16:
+                snap_d = self.edge_snap_dist
+                if self._undocked_from == "left" and nx > min_x + snap_d + 16:
                     self._undocked_from = None
-                elif self._undocked_from == "right" and nx < max_x - self.EDGE_SNAP_DIST - 16:
+                elif self._undocked_from == "right" and nx < max_x - snap_d - 16:
                     self._undocked_from = None
             if self.dock_side is not None and self._bounds is not None:
-                if self.dock_side == "left" and nx > self._bounds[0] + self.EDGE_SNAP_DIST:
+                snap_d = self.edge_snap_dist
+                if self.dock_side == "left" and nx > self._bounds[0] + snap_d:
                     self.dock_side = None
-                elif self.dock_side == "right" and nx < self._bounds[2] - self.EDGE_SNAP_DIST:
+                elif self.dock_side == "right" and nx < self._bounds[2] - snap_d:
                     self.dock_side = None
 
     def _handle_lbutton_up(self) -> None:
@@ -682,14 +708,15 @@ class PetWindow:
                 self._pulling_from_dock = None
             elif self._bounds is not None:
                 min_x, _, max_x, _ = self._bounds
-                if self.x <= min_x + self.EDGE_SNAP_DIST and undocked_from != "left":
+                snap_d = self.edge_snap_dist
+                if self.x <= min_x + snap_d and undocked_from != "left":
                     self.x = min_x
                     user32.SetWindowPos(
                         self.hwnd, None, self.x, self.y, 0, 0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     )
                     self.set_dock_side("left", animate=True)
-                elif self.x >= max_x - self.EDGE_SNAP_DIST and undocked_from != "right":
+                elif self.x >= max_x - snap_d and undocked_from != "right":
                     self.x = max_x
                     user32.SetWindowPos(
                         self.hwnd, None, self.x, self.y, 0, 0,
@@ -852,16 +879,22 @@ class PetWindow:
         else:
             key = "idle"
         entry = self.sprites[key]
-        base_w, base_h = entry.w, entry.h
+        base_w = max(1, round(entry.w * self.display_scale))
+        base_h = max(1, round(entry.h * self.display_scale))
 
         sw = max(1, round(base_w * sx))
         sh = max(1, round(base_h * sy))
 
-        if sw == base_w and sh == base_h:
+        if sw == entry.w and sh == entry.h:
             aura_s = entry.aura_1x
             lit_s = entry.lit_1x
         else:
-            aura_s = cv2.resize(entry.aura_1x, (sw, sh), interpolation=cv2.INTER_LINEAR)
+            interp_aura = (
+                cv2.INTER_AREA
+                if (entry.aura_1x.shape[1] >= sw and entry.aura_1x.shape[0] >= sh)
+                else cv2.INTER_LINEAR
+            )
+            aura_s = cv2.resize(entry.aura_1x, (sw, sh), interpolation=interp_aura)
             interp_lit = (
                 cv2.INTER_AREA
                 if (entry.lit_hd.shape[1] >= sw and entry.lit_hd.shape[0] >= sh)
@@ -881,7 +914,8 @@ class PetWindow:
         comp = np.clip(lit_f + aura_contrib, 0.0, 255.0).astype(np.uint8)
 
         px_base = (self.canvas_w - sw) // 2
-        py = max(0, min(self.canvas_h - sh, self.canvas_h - 10 - sh))
+        bottom_pad = round(10 * self.display_scale)
+        py = max(0, min(self.canvas_h - sh, self.canvas_h - bottom_pad - sh))
         side = self.dock_side or self._tuck_side
         if tuck > 0.001 and side == "right":
             px_tucked = self.canvas_w - round(sw * self._idle_split_frac)

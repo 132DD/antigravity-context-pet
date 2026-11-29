@@ -196,10 +196,6 @@ def build_assets(target_max_dim: int = 280) -> dict[str, Path]:
         (0.530, 0.225),
         (0.618, 0.242),
         (0.716, 0.211),
-        (0.169, 0.683),
-        (0.220, 0.764),
-        (0.178, 0.763),
-        (0.191, 0.664),
     ]
     hiss_pockets = [
         (0.268, 0.794), # left pocket between ribbon and thigh/leg

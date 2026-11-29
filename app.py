@@ -54,6 +54,7 @@ DWMWA_CLOAKED = 14
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+MONITOR_DEFAULTTONEAREST = 2
 EVENT_SYSTEM_MOVESIZESTART = 0x000A
 EVENT_SYSTEM_MOVESIZEEND = 0x000B
 EVENT_SYSTEM_MINIMIZESTART = 0x0016
@@ -77,6 +78,15 @@ class PROCESSENTRY32W(ctypes.Structure):
         ("pcPriClassBase", ctypes.c_long),
         ("dwFlags", wt.DWORD),
         ("szExeFile", wt.WCHAR * 260),
+    ]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("rcMonitor", wt.RECT),
+        ("rcWork", wt.RECT),
+        ("dwFlags", wt.DWORD),
     ]
 
 
@@ -139,8 +149,33 @@ user32.DeferWindowPos.argtypes = [
 user32.DeferWindowPos.restype = wt.HANDLE
 user32.EndDeferWindowPos.argtypes = [wt.HANDLE]
 user32.EndDeferWindowPos.restype = wt.BOOL
+user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+user32.MonitorFromWindow.restype = wt.HMONITOR
+user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.POINTER(MONITORINFO)]
+user32.GetMonitorInfoW.restype = wt.BOOL
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
 dwmapi.DwmGetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, wt.LPVOID, wt.DWORD]
 dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+
+
+def get_window_height_scale(hwnd: Optional[int], ag_rect: tuple[int, int, int, int]) -> float:
+    """Return proportional sprite scale `[0.30, 1.0]` from Antigravity height vs monitor work-area height."""
+    work_h = 0
+    if hwnd:
+        hmon = user32.MonitorFromWindow(wt.HWND(hwnd), MONITOR_DEFAULTTONEAREST)
+        if hmon:
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                work_h = mi.rcWork.bottom - mi.rcWork.top
+    if work_h <= 0:
+        work_h = max(300, user32.GetSystemMetrics(1))
+    ag_h = max(1, ag_rect[3] - ag_rect[1])
+    ratio = ag_h / float(work_h)
+    if ratio >= 0.96:
+        return 1.0
+    return min(1.0, max(0.30, ratio))
 
 
 def get_window_visible_rect(hwnd: int) -> tuple[int, int, int, int]:
@@ -437,6 +472,14 @@ class ContextPetApp:
         max_y = max(min_y, b - self.pet.canvas_h + 6)
         return (min_x, min_y, max_x, max_y)
 
+    def _normalize_rel_offsets(self, ag_rect: tuple[int, int, int, int]) -> tuple[int, int]:
+        """Convert current `(pet.x, pet.y)` inside `ag_rect` to 1x-normalized `(rel_right, rel_bottom)`."""
+        _, _, r, b = ag_rect
+        scale = max(0.1, self.pet.display_scale)
+        rel_r_1x = self.pet.base_canvas_w + round((r - self.pet.x - self.pet.canvas_w) / scale)
+        rel_b_1x = self.pet.base_canvas_h + round((b - self.pet.y - self.pet.canvas_h) / scale)
+        return (rel_r_1x, rel_b_1x)
+
     def _apply_rel_pos_in_rect(
         self,
         ag_rect: tuple[int, int, int, int],
@@ -448,6 +491,7 @@ class ContextPetApp:
         min_x, _, max_x, _ = bounds
         self.pet.set_bounds(*bounds, apply_pos=apply_pos)
 
+        scale = self.pet.display_scale
         rel_r = self.cfg.get("rel_right")
         rel_b = self.cfg.get("rel_bottom")
 
@@ -455,10 +499,11 @@ class ContextPetApp:
             if rel_r is None:
                 dock_side = "right"
             else:
-                cand_x = r - int(rel_r)
-                if cand_x <= min_x + self.pet.EDGE_SNAP_DIST:
+                cand_x = r - self.pet.canvas_w - round((int(rel_r) - self.pet.base_canvas_w) * scale)
+                snap_d = self.pet.edge_snap_dist
+                if cand_x <= min_x + snap_d:
                     dock_side = "left"
-                elif cand_x >= max_x - self.pet.EDGE_SNAP_DIST:
+                elif cand_x >= max_x - snap_d:
                     dock_side = "right"
                 else:
                     dock_side = None
@@ -471,19 +516,23 @@ class ContextPetApp:
         elif dock_side == "right":
             target_x = max_x
         elif rel_r is not None:
-            target_x = r - int(rel_r)
+            target_x = r - self.pet.canvas_w - round((int(rel_r) - self.pet.base_canvas_w) * scale)
         else:
             target_x = max_x
 
-        target_y = (b - int(rel_b)) if rel_b is not None else (b - self.pet.canvas_h + 2)
+        if rel_b is not None:
+            target_y = b - self.pet.canvas_h - round((int(rel_b) - self.pet.base_canvas_h) * scale)
+        else:
+            target_y = b - self.pet.canvas_h + round(2 * scale)
 
         self.pet.move_to(target_x, target_y)
         if not self.pet._dragging and self.pet.dock_side != dock_side:
             self.pet.set_dock_side(dock_side, animate=False)
+        rel_r_1x, rel_b_1x = self._normalize_rel_offsets(ag_rect)
         if persist_clamped or rel_r is None or dock_side in ("left", "right"):
-            self.cfg["rel_right"] = r - self.pet.x
+            self.cfg["rel_right"] = rel_r_1x
         if persist_clamped or rel_b is None:
-            self.cfg["rel_bottom"] = b - self.pet.y
+            self.cfg["rel_bottom"] = rel_b_1x
 
     def _uninstall_win_hook(self) -> None:
         if self._win_hook_sys:
@@ -558,21 +607,34 @@ class ContextPetApp:
         if self._ag_rect == new_rect:
             return new_rect
 
+        target_scale = get_window_height_scale(self._ag_hwnd, new_rect)
+        scale_changed = self.pet.set_display_scale(target_scale)
+
         self._ag_rect = new_rect
         self._apply_rel_pos_in_rect(new_rect, apply_pos=False)
 
         count = (1 if self.pet.visible else 0) + (1 if self.panel.visible else 0)
         if count > 0:
             hdwp = user32.BeginDeferWindowPos(count)
-            flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+            pos_flags = SWP_NOZORDER | SWP_NOACTIVATE
             if hdwp:
                 if self.pet.visible:
-                    hdwp = user32.DeferWindowPos(hdwp, self.pet.hwnd, None, self.pet.x, self.pet.y, 0, 0, flags)
+                    pet_flags = pos_flags if scale_changed else (SWP_NOSIZE | pos_flags)
+                    hdwp = user32.DeferWindowPos(
+                        hdwp,
+                        self.pet.hwnd,
+                        None,
+                        self.pet.x,
+                        self.pet.y,
+                        self.pet.canvas_w if scale_changed else 0,
+                        self.pet.canvas_h if scale_changed else 0,
+                        pet_flags,
+                    )
                 if self.panel.visible and hdwp:
                     px, py, _pw, _ph = self.panel.compute_dock_rect(
                         self.pet.x, self.pet.y, self.pet.canvas_w, self.pet.canvas_h, bounds=new_rect
                     )
-                    hdwp = user32.DeferWindowPos(hdwp, self.panel.hwnd, None, px, py, 0, 0, flags)
+                    hdwp = user32.DeferWindowPos(hdwp, self.panel.hwnd, None, px, py, 0, 0, SWP_NOSIZE | pos_flags)
                 if hdwp:
                     user32.EndDeferWindowPos(hdwp)
 
@@ -706,9 +768,9 @@ class ContextPetApp:
 
     def _save_rel_pos(self) -> None:
         if self._ag_rect is not None:
-            _, _, r, b = self._ag_rect
-            self.cfg["rel_right"] = r - self.pet.x
-            self.cfg["rel_bottom"] = b - self.pet.y
+            rel_r_1x, rel_b_1x = self._normalize_rel_offsets(self._ag_rect)
+            self.cfg["rel_right"] = rel_r_1x
+            self.cfg["rel_bottom"] = rel_b_1x
         self.cfg["dock_side"] = self.pet.dock_side
         save_config(self.cfg)
 
@@ -752,9 +814,9 @@ class ContextPetApp:
 
     def _on_pet_move(self, x: int, y: int, w: int, h: int) -> None:
         if self._ag_rect is not None:
-            _, _, r, b = self._ag_rect
-            self.cfg["rel_right"] = r - x
-            self.cfg["rel_bottom"] = b - y
+            rel_r_1x, rel_b_1x = self._normalize_rel_offsets(self._ag_rect)
+            self.cfg["rel_right"] = rel_r_1x
+            self.cfg["rel_bottom"] = rel_b_1x
         if self.panel.visible:
             self.panel.dock_near_pet(x, y, w, h, bounds=self._ag_rect)
 
@@ -762,10 +824,11 @@ class ContextPetApp:
         self.pet.move_to(self.pet.x + dx, self.pet.y + dy)
         if self._ag_rect is not None:
             min_x, _, max_x, _ = self._compute_pet_bounds(self._ag_rect)
-            if self.pet.x <= min_x + self.pet.EDGE_SNAP_DIST:
+            snap_d = self.pet.edge_snap_dist
+            if self.pet.x <= min_x + snap_d:
                 self.pet.move_to(min_x, self.pet.y)
                 self.pet.set_dock_side("left", animate=False)
-            elif self.pet.x >= max_x - self.pet.EDGE_SNAP_DIST:
+            elif self.pet.x >= max_x - snap_d:
                 self.pet.move_to(max_x, self.pet.y)
                 self.pet.set_dock_side("right", animate=False)
             else:
