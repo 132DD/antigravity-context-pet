@@ -472,7 +472,7 @@ class PetWindow:
     def edge_snap_dist(self) -> int:
         return max(24, round(self.EDGE_SNAP_DIST * self.display_scale))
 
-    def set_display_scale(self, scale: float) -> bool:
+    def set_display_scale(self, scale: float, render: bool = True) -> bool:
         """Proportionally scale sprite & canvas (clamped to [0.30, 1.0]) using HD masters."""
         clamped = min(1.0, max(0.30, float(scale)))
         target_w = max(80, round(self.base_canvas_w * clamped))
@@ -484,7 +484,8 @@ class PetWindow:
         self.canvas_h = target_h
         if getattr(self, "hwnd", None):
             self._alloc_dib_surface()
-            self._render_frame()
+            if render:
+                self._render_frame()
         return True
 
     def reload_sprites(self) -> None:
@@ -797,8 +798,8 @@ class PetWindow:
             self._render_frame()
             user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
             user32.SetWindowPos(
-                self.hwnd, HWND_TOP, self.x, self.y, 0, 0,
-                SWP_NOSIZE | SWP_NOACTIVATE,
+                self.hwnd, HWND_TOP, self.x, self.y, self.canvas_w, self.canvas_h,
+                SWP_NOACTIVATE,
             )
 
     def hide(self) -> None:

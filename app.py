@@ -10,13 +10,14 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
 import traceback
 from pathlib import Path
 from typing import Optional
 
-from context_reader import ContextReader, DEFAULT_LIMIT
+from context_reader import ContextReader, ConversationStats, DEFAULT_LIMIT
 from monitor_panel import MonitorPanel
 from pet_window import PetWindow
 from prepare_assets import ASSETS_DIR, build_assets
@@ -387,6 +388,15 @@ class ContextPetApp:
         self._ag_moving = False
         self._pending_tk_snap = False
         self._pending_sync_rescan = False
+        self._in_anim_tick = False
+        self._last_conv_id: Optional[str] = None
+        self._latest_stats: Optional[ConversationStats] = None
+        self._pending_stats: Optional[ConversationStats] = None
+        self._stats_lock = threading.Lock()
+        self._stats_wake_ev = threading.Event()
+        self._stats_stop_ev = threading.Event()
+        self._ag_alive_flag = False
+        self._panel_visible_flag = False
 
         # Ensure assets exist at configured size (including press expressions and HD supersampled masters)
         sprite_size = int(self.cfg.get("sprite_size", 280))
@@ -459,6 +469,10 @@ class ContextPetApp:
         self._menu.add_command(label="完全退出挂件", command=self.quit)
 
         self._anim_job: Optional[str] = None
+        self._stats_thread = threading.Thread(
+            target=self._stats_worker_loop, name="ContextStatsWorker", daemon=True
+        )
+        self._stats_thread.start()
         self._sync_antigravity_window(force_rescan=True)
         self._window_sync_tick()
         self._anim_tick()
@@ -608,10 +622,12 @@ class ContextPetApp:
             return new_rect
 
         target_scale = get_window_height_scale(self._ag_hwnd, new_rect)
-        scale_changed = self.pet.set_display_scale(target_scale)
+        scale_changed = self.pet.set_display_scale(target_scale, render=False)
 
         self._ag_rect = new_rect
         self._apply_rel_pos_in_rect(new_rect, apply_pos=False)
+        if scale_changed and self.pet.visible:
+            self.pet._render_frame()
 
         count = (1 if self.pet.visible else 0) + (1 if self.panel.visible else 0)
         if count > 0:
@@ -663,7 +679,8 @@ class ContextPetApp:
 
     def _sync_antigravity_window(self, force_rescan: bool = False) -> None:
         self._scan_tick_count += 1
-        if force_rescan or (self._scan_tick_count % 12 == 0) or (
+        scan_period = 4 if self._ag_hwnd is None else 12
+        if force_rescan or (self._scan_tick_count % scan_period == 0) or (
             self._ag_hwnd is not None
             and (not user32.IsWindow(self._ag_hwnd) or not user32.IsWindowVisible(self._ag_hwnd))
         ):
@@ -673,8 +690,10 @@ class ContextPetApp:
                 dlog(f"scan: pids={len(self._ag_pids)} ag_hwnd={self._ag_hwnd} all={len(self._ag_all_hwnds)}")
 
         ag_alive = bool(self._ag_pids)
+        self._ag_alive_flag = ag_alive
         if ag_alive and not self._last_ag_alive:
             self._paused_until_restart = False
+            self._stats_wake_ev.set()
         self._last_ag_alive = ag_alive
 
         if self.watch_mode and not ag_alive:
@@ -730,6 +749,9 @@ class ContextPetApp:
                 if info is not None and not info[1]:
                     self._ag_hwnd = fg
                     self._ag_all_hwnds.add(fg)
+                    self._ensure_win_hook(fg)
+                    self._snap_to_antigravity_rect(sync_tk=True)
+                    self._stats_wake_ev.set()
 
             # Keep pet & panel cleanly in the normal Z-order slot directly above Antigravity:
             # - They always stay on the Antigravity page (never vanish when another window opens!)
@@ -763,16 +785,23 @@ class ContextPetApp:
             self._pending_panel_job = None
         if self.panel.visible:
             self.panel.hide()
+        self._panel_visible_flag = False
         if self.pet.visible:
             self.pet.hide()
 
     def _save_rel_pos(self) -> None:
+        changed = False
         if self._ag_rect is not None:
             rel_r_1x, rel_b_1x = self._normalize_rel_offsets(self._ag_rect)
-            self.cfg["rel_right"] = rel_r_1x
-            self.cfg["rel_bottom"] = rel_b_1x
-        self.cfg["dock_side"] = self.pet.dock_side
-        save_config(self.cfg)
+            if self.cfg.get("rel_right") != rel_r_1x or self.cfg.get("rel_bottom") != rel_b_1x:
+                self.cfg["rel_right"] = rel_r_1x
+                self.cfg["rel_bottom"] = rel_b_1x
+                changed = True
+        if self.cfg.get("dock_side") != self.pet.dock_side:
+            self.cfg["dock_side"] = self.pet.dock_side
+            changed = True
+        if changed:
+            save_config(self.cfg)
 
     def _on_pet_drag_end(self) -> None:
         if self.panel.visible:
@@ -787,25 +816,42 @@ class ContextPetApp:
             self.root.after_cancel(self._pending_panel_job)
             self._pending_panel_job = None
 
-        if self._anim_job is not None:
-            self.root.after_cancel(self._anim_job)
-            self._anim_job = None
+        if not self._in_anim_tick:
+            if self._anim_job is not None:
+                self.root.after_cancel(self._anim_job)
+                self._anim_job = None
             self._anim_tick()
 
         if is_awake:
-            # Open monitor panel immediately on release beside the character
+            # Open monitor panel immediately from pre-warmed stats (zero blocking I/O on click)
             self._open_panel_now()
+            self._stats_wake_ev.set()
         else:
+            self._panel_visible_flag = False
             self.panel.hide()
 
         self._save_rel_pos()
+
+    def _consume_pending_stats(self) -> Optional[ConversationStats]:
+        with self._stats_lock:
+            if self._pending_stats is not None:
+                self._latest_stats = self._pending_stats
+                self._pending_stats = None
+        return self._latest_stats
 
     def _open_panel_now(self) -> None:
         self._pending_panel_job = None
         dlog(f"open_panel_now: visible={self.pet.visible} awake={self.pet.is_awake}")
         if self.pet.visible and self.pet.is_awake:
-            stats = self.reader.get_active_stats()
-            self.panel.update_stats(stats)
+            self._panel_visible_flag = True
+            stats = self._consume_pending_stats()
+            if stats is not None:
+                if self._last_conv_id != stats.conversation_id:
+                    self._last_conv_id = stats.conversation_id
+                    dlog(f"conv: {stats.conversation_id[:8]} {stats.title}")
+                self.panel.update_stats(stats)
+            else:
+                self._stats_wake_ev.set()
             self.panel.show_near(
                 self.pet.x, self.pet.y, self.pet.canvas_w, self.pet.canvas_h, bounds=self._ag_rect
             )
@@ -901,29 +947,55 @@ class ContextPetApp:
         self.root.after(70, self._window_sync_tick)
 
     def _anim_tick(self) -> None:
-        if self._pending_sync_rescan:
-            self._pending_sync_rescan = False
-            self._sync_antigravity_window()
-        if self._pending_tk_snap:
-            self._pending_tk_snap = False
-            self._snap_to_antigravity_rect(sync_tk=True)
-        self.pet.poll_events()
-        self.pet.tick()
-        if self._ag_moving:
-            self._snap_win32_only()
+        self._anim_job = None
+        self._in_anim_tick = True
+        try:
+            if self._pending_sync_rescan:
+                self._pending_sync_rescan = False
+                self._sync_antigravity_window()
+            if self._pending_tk_snap:
+                self._pending_tk_snap = False
+                self._snap_to_antigravity_rect(sync_tk=True)
+            self.pet.poll_events()
+            self.pet.tick()
+            if self._ag_moving:
+                self._snap_win32_only()
+        finally:
+            self._in_anim_tick = False
         delay_ms = 4 if (self.pet.is_animating or self.pet._pressed or self._ag_moving) else 32
         self._anim_job = self.root.after(delay_ms, self._anim_tick)
 
+    def _stats_worker_loop(self) -> None:
+        while not self._stats_stop_ev.is_set():
+            active = self._ag_alive_flag or self._panel_visible_flag or (not self.watch_mode)
+            if active:
+                try:
+                    stats = self.reader.get_active_stats()
+                    with self._stats_lock:
+                        self._pending_stats = stats
+                except Exception as exc:
+                    dlog(f"stats_worker err: {exc!r}")
+                interval = 0.15 if self._panel_visible_flag else 0.30
+            else:
+                interval = 1.0
+            self._stats_wake_ev.wait(interval)
+            self._stats_wake_ev.clear()
+
     def _stats_tick(self) -> None:
-        if self.panel.visible and not self.pet.is_animating:
-            stats = self.reader.get_active_stats()
-            if getattr(self, "_last_conv_id", None) != stats.conversation_id:
+        stats = self._consume_pending_stats()
+        if stats is not None:
+            if self._last_conv_id != stats.conversation_id:
                 self._last_conv_id = stats.conversation_id
                 dlog(f"conv: {stats.conversation_id[:8]} {stats.title}")
-            self.panel.update_stats(stats)
+            if not self.pet.is_animating:
+                self.panel.update_stats(stats)
+        elif self._latest_stats is not None and not self.pet.is_animating:
+            self.panel.update_stats(self._latest_stats)
         self.root.after(100, self._stats_tick)
 
     def quit(self) -> None:
+        self._stats_stop_ev.set()
+        self._stats_wake_ev.set()
         self._uninstall_win_hook()
         self._save_rel_pos()
         self._hide_all()

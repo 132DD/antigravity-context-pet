@@ -6,8 +6,9 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -73,6 +74,7 @@ class ContextReader:
     SPEED_WINDOW_SEC = 30.0
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._transcript_cache: dict[str, tuple[int, int, ConversationStats]] = {}
         self._pbtxt_cache: dict[str, tuple[int, str, tuple[int, int, int]]] = {}
         self._speed_events: dict[str, list[_SpeedEvent]] = {}
@@ -162,7 +164,11 @@ class ContextReader:
         return (best_id, best_title)
 
     def get_active_stats(self) -> ConversationStats:
-        """Fetch stats for the currently viewed conversation window."""
+        """Fetch stats for the currently viewed conversation window (thread-safe snapshot)."""
+        with self._lock:
+            return self._get_active_stats_unlocked()
+
+    def _get_active_stats_unlocked(self) -> ConversationStats:
         conv_id, title = self._scan_annotations()
         if not conv_id:
             return ConversationStats(
@@ -205,8 +211,10 @@ class ContextReader:
             stats = cached[2]
             if stats.title != title:
                 stats.title = title
-            stats.tok_per_sec, stats.out_per_sec = self._compute_rates(conv_id, now)
-            return stats
+            tok_per_sec, out_per_sec = self._compute_rates(conv_id, now)
+            stats.tok_per_sec = tok_per_sec
+            stats.out_per_sec = out_per_sec
+            return replace(stats)
 
         used_context = 0
         sum_input = 0
@@ -312,4 +320,4 @@ class ContextReader:
             out_per_sec=out_per_sec,
         )
         self._transcript_cache[conv_id] = (mtime_ns, size, stats)
-        return stats
+        return replace(stats)

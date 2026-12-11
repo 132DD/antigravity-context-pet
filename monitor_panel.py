@@ -31,6 +31,7 @@ DWMWCP_ROUND = 2
 LIMIT_PRESETS = [
     ("128K", 131_072),
     ("200K", 200_000),
+    ("512K", 524_288),
     ("1M", 1_048_576),
     ("2M", 2_097_152),
 ]
@@ -96,6 +97,7 @@ class MonitorPanel:
 
         self.visible = False
         self._last_stats: ConversationStats | None = None
+        self._last_render_key: tuple | None = None
         self._drag_origin = (0, 0)
 
         self.win = tk.Toplevel(root)
@@ -347,7 +349,7 @@ class MonitorPanel:
                 fg=self.TEXT_SUB,
                 bg=self.CARD_BG,
                 font=("Consolas", 8, "bold"),
-                padx=6,
+                padx=5,
                 pady=2,
                 cursor="hand2",
             )
@@ -361,7 +363,7 @@ class MonitorPanel:
             fg=self.TEXT_SUB,
             bg=self.CARD_BG,
             font=("Microsoft YaHei UI", 8),
-            padx=6,
+            padx=5,
             pady=2,
             cursor="hand2",
         )
@@ -469,6 +471,26 @@ class MonitorPanel:
 
     def update_stats(self, stats: ConversationStats) -> None:
         self._last_stats = stats
+        limit = max(1, self.context_limit)
+        render_key = (
+            stats.conversation_id,
+            stats.title,
+            stats.model_name,
+            stats.used_context,
+            stats.total_tokens,
+            stats.sum_input,
+            stats.sum_cache_read,
+            stats.sum_output,
+            stats.step_count,
+            stats.last_input,
+            stats.last_cache_read,
+            round(max(0.0, stats.tok_per_sec), 1),
+            round(max(0.0, stats.out_per_sec), 1),
+            limit,
+        )
+        if self._last_render_key == render_key:
+            return
+        self._last_render_key = render_key
 
         title = stats.title.strip() or "未命名对话"
         if len(title) > 20:
@@ -479,7 +501,6 @@ class MonitorPanel:
         )
 
         used = stats.used_context
-        limit = max(1, self.context_limit)
         pct = min(100.0, (used / limit) * 100.0)
 
         if pct >= 85.0:

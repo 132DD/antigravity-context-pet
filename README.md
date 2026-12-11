@@ -27,7 +27,7 @@ A floating Windows desktop chibi catgirl pet & real-time context/token monitor f
   - 非强制最前（non-topmost）精准插槽置于 Antigravity 窗口正上方：切到游戏或浏览器时不会遮挡其他应用，最小化其他窗口时挂件仍留在 Antigravity 页面上即时恢复。
 - **实时上下文与 Token 遥测面板**
   - 自动读取 `~/.gemini/antigravity/annotations/*.pbtxt` 实时追踪当前正在查看的对话窗口，每 `100ms` 增量读取对应 `transcript.jsonl`。
-  - **当前窗口上下文**：实时占用 Token、占比进度条，支持 `128K` / `200K` / `1M` / `2M` / 自定义上限预设。
+  - **当前窗口上下文**：实时占用 Token、占比进度条，支持 `128K` / `200K` / `512K` / `1M` / `2M` / 自定义上限预设。
   - **本窗口累计 Token**：累计总量与 `新输入 · 缓存 · 输出 · 步数` 拆分。
   - **可视化缓存命中率**：同时展示整窗累计与末步实时命中率，配合双色分段条直观呈现缓存复用比例。
   - **实时消耗速度**：基于 `30s` 滚动时间窗实时计算总速率与输出生成速率（`tok/s`），空闲后自动衰减归零。
